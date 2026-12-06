@@ -1,9 +1,9 @@
 """
 Generate cinema schedule images from supported cinema schedule sources.
 
-Set SCHEDULE_PARSER in .env to choose the source:
-    kinominska  — kinominska.by (default)
-    bycard      — bycard.by
+Set SCHEDULE_PARSER in .env (or pass --parser) to choose the source:
+    bycard      — bycard.by (default)
+    kinominska  — kinominska.by (automatic fallback when bycard fails)
 
 Usage:
     python make_schedule.py
@@ -14,6 +14,7 @@ Usage:
 import argparse
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +24,7 @@ import requests
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
 
-from parsers import get_parser
+from parsers import DEFAULT_PARSER, get_parser, parser_chain
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,62 @@ COLOR_TEXT_MUTED = (255, 255, 255)  # all text at full opacity
 COLOR_TIME_BG = (125, 105, 215)
 COLOR_TIME_BORDER = (205, 195, 245)
 COLOR_FOOTER_TEXT = (48, 48, 48)
+
+# Files removed by the age-based cleanup. Schedule images are matched by the
+# exact generated name so unrelated pictures in the output directory survive.
+SCHEDULE_IMAGE_PATTERN = re.compile(
+    r"^\d{2} (?:" + "|".join(MONTHS_GEN) + r") \d+\.jpg$"
+)
+LOG_FILE_PATTERN = re.compile(r"^logs-.*\.txt$")
+POSTER_FILE_PATTERN = re.compile(r"\.(?:jpe?g|png)$", re.IGNORECASE)
+
+
+def cleanup_old_files(targets, max_age_days):
+    """Delete matching files whose modification time is older than the cutoff.
+
+    `targets` is an iterable of (directory, compiled_pattern) pairs. Returns the
+    list of removed paths.
+    """
+    if max_age_days <= 0:
+        return []
+
+    cutoff = time.time() - max_age_days * 86400
+    removed = []
+
+    for directory, pattern in targets:
+        directory = Path(directory)
+        if not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if not path.is_file() or not pattern.search(path.name):
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed.append(str(path))
+            except OSError as e:
+                logger.warning("Failed to remove '%s': %s", path, e)
+
+    return removed
+
+
+def cleanup_unused_files(output_dir, cache_dir, max_age_days):
+    """Remove old run logs, generated schedule images and cached posters."""
+    removed = cleanup_old_files(
+        [
+            (Path("."), LOG_FILE_PATTERN),
+            (Path(output_dir), SCHEDULE_IMAGE_PATTERN),
+            (Path(cache_dir), POSTER_FILE_PATTERN),
+        ],
+        max_age_days,
+    )
+    if removed:
+        logger.info(
+            "Removed %d file(s) older than %d day(s).", len(removed), max_age_days
+        )
+        for path in removed:
+            logger.info("  %s", path)
+    return removed
 
 
 def setup_logging(date_obj, debug=False):
@@ -147,73 +204,76 @@ def rounded_rectangle_mask(size, radius):
     return mask
 
 
-def get_font(size, weight="bold", font_dir=None):
-    """Return a Montserrat TrueType font, falling back to DejaVu/Arial."""
-    weight_files = {
-        "extrabold": ["Montserrat-ExtraBold.ttf", "Montserrat-Bold.ttf"],
-        "bold": ["Montserrat-Bold.ttf", "Montserrat-SemiBold.ttf"],
-        "semibold": ["Montserrat-SemiBold.ttf", "Montserrat-Bold.ttf"],
-        "medium": ["Montserrat-Medium.ttf", "Montserrat-SemiBold.ttf"],
-    }
-    candidates = weight_files.get(weight, weight_files["bold"])
+FONT_FILES = {
+    "extrabold": [
+        "Montserrat-ExtraBold.ttf",
+        "Montserrat-Bold.ttf",
+        "arialbd.ttf",
+        "Arial Bold.ttf",
+    ],
+    "bold": [
+        "Montserrat-Bold.ttf",
+        "Montserrat-SemiBold.ttf",
+        "arialbd.ttf",
+        "Arial Bold.ttf",
+    ],
+    "semibold": [
+        "Montserrat-SemiBold.ttf",
+        "Montserrat-Bold.ttf",
+        "arialbd.ttf",
+        "Arial Bold.ttf",
+        "arial.ttf",
+        "Arial.ttf",
+    ],
+    "medium": [
+        "Montserrat-Medium.ttf",
+        "Montserrat-SemiBold.ttf",
+        "arial.ttf",
+        "Arial.ttf",
+    ],
+}
+
+SYSTEM_FONT_PATHS = [
+    "C:/Windows/Fonts",
+    "/usr/share/fonts/truetype/montserrat",
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts/TTF",
+    "/System/Library/Fonts",
+]
+
+
+def font_path(weight, font_dir):
+    """Return the best available font file path for the requested weight."""
+    candidates = FONT_FILES.get(weight, FONT_FILES["bold"])
 
     # Bundled fonts first
     if font_dir:
         for name in candidates:
             path = Path(font_dir) / name
             if path.exists():
-                return ImageFont.truetype(str(path), s(size))
+                return str(path)
 
-    # Windows system fonts
-    windows_fonts = Path("C:/Windows/Fonts")
-    win_candidates = {
-        "extrabold": [
-            "Montserrat-ExtraBold.ttf",
-            "Montserrat-Bold.ttf",
-            "arialbd.ttf",
-            "Arial Bold.ttf",
-        ],
-        "bold": [
-            "Montserrat-Bold.ttf",
-            "Montserrat-SemiBold.ttf",
-            "arialbd.ttf",
-            "Arial Bold.ttf",
-        ],
-        "semibold": [
-            "Montserrat-SemiBold.ttf",
-            "Montserrat-Bold.ttf",
-            "arial.ttf",
-            "Arial.ttf",
-        ],
-    }
-    win_list = win_candidates.get(weight, win_candidates["bold"])
-    for name in win_list:
-        path = windows_fonts / name
-        if path.exists():
-            return ImageFont.truetype(str(path), s(size))
-
-    # Linux / macOS fallback paths
-    system_paths = [
-        "/usr/share/fonts/truetype/montserrat",
-        "/usr/share/fonts/truetype/dejavu",
-        "/usr/share/fonts/TTF",
-        "/System/Library/Fonts",
-    ]
-    for sp in system_paths:
+    # System fonts (Windows, Linux, macOS)
+    for directory in SYSTEM_FONT_PATHS:
         for name in candidates:
-            path = Path(sp) / name
+            path = Path(directory) / name
             if path.exists():
-                return ImageFont.truetype(str(path), s(size))
+                return str(path)
 
     # Last resort bundled DejaVu
     if font_dir:
         dejavu = Path(font_dir) / "DejaVuSans-Bold.ttf"
         if dejavu.exists():
-            return ImageFont.truetype(str(dejavu), s(size))
+            return str(dejavu)
 
     raise FileNotFoundError(
         "No suitable font found. Please place Montserrat-Bold.ttf in the fonts folder."
     )
+
+
+def get_font(size, weight="bold", font_dir=None):
+    """Return a TrueType font for the requested weight at supersampled size."""
+    return ImageFont.truetype(font_path(weight, font_dir), s(size))
 
 
 def download_poster(session, url, cache_dir):
@@ -256,7 +316,7 @@ def wrap_text(draw, text, font, max_width):
 
 
 def format_duration(duration_str):
-    m = __import__("re").search(r"(\d+)", duration_str)
+    m = re.search(r"(\d+)", duration_str or "")
     if not m:
         return duration_str or ""
     minutes = int(m.group(1))
@@ -297,70 +357,6 @@ def draw_poster(img, x, y, poster_path, radius=16):
         placeholder = Image.new("RGB", (s(POSTER_W), s(POSTER_H)), (60, 60, 90))
         mask = rounded_rectangle_mask((POSTER_W, POSTER_H), radius)
         img.paste(placeholder, (s(x), s(y)), mask)
-
-
-def font_path(weight, font_dir):
-    """Return the best available font file path for the requested weight."""
-    weight_files = {
-        "extrabold": ["Montserrat-ExtraBold.ttf", "Montserrat-Bold.ttf"],
-        "bold": ["Montserrat-Bold.ttf", "Montserrat-SemiBold.ttf"],
-        "semibold": ["Montserrat-SemiBold.ttf", "Montserrat-Bold.ttf"],
-        "medium": ["Montserrat-Medium.ttf", "Montserrat-SemiBold.ttf"],
-    }
-    candidates = weight_files.get(weight, weight_files["bold"])
-
-    if font_dir:
-        for name in candidates:
-            path = Path(font_dir) / name
-            if path.exists():
-                return str(path)
-
-    windows_fonts = Path("C:/Windows/Fonts")
-    win_map = {
-        "extrabold": [
-            "Montserrat-ExtraBold.ttf",
-            "Montserrat-Bold.ttf",
-            "arialbd.ttf",
-            "Arial Bold.ttf",
-        ],
-        "bold": [
-            "Montserrat-Bold.ttf",
-            "Montserrat-SemiBold.ttf",
-            "arialbd.ttf",
-            "Arial Bold.ttf",
-        ],
-        "semibold": [
-            "Montserrat-SemiBold.ttf",
-            "Montserrat-Bold.ttf",
-            "arialbd.ttf",
-            "Arial Bold.ttf",
-        ],
-    }
-    for name in win_map.get(weight, win_map["bold"]):
-        path = windows_fonts / name
-        if path.exists():
-            return str(path)
-
-    system_paths = [
-        "/usr/share/fonts/truetype/montserrat",
-        "/usr/share/fonts/truetype/dejavu",
-        "/usr/share/fonts/TTF",
-        "/System/Library/Fonts",
-    ]
-    for sp in system_paths:
-        for name in candidates:
-            path = Path(sp) / name
-            if path.exists():
-                return str(path)
-
-    if font_dir:
-        dejavu = Path(font_dir) / "DejaVuSans-Bold.ttf"
-        if dejavu.exists():
-            return str(dejavu)
-
-    raise FileNotFoundError(
-        "No suitable font found. Please place Montserrat-Bold.ttf in the fonts folder."
-    )
 
 
 def load_icon(path, size):
@@ -441,7 +437,7 @@ def draw_card(draw, img, movie, x, y, fonts, font_dir):
         meta_y += len(info_lines) * meta_line_h
 
     # Session time buttons placed right after the meta text (top to bottom)
-    sessions = sorted(movie.get("sessions", []), key=lambda s: s.get("time", ""))
+    sessions = sorted(movie.get("sessions", []), key=lambda sess: sess.get("time", ""))
     button_w = 100
     button_h = 46
     button_gap_x = 12
@@ -644,6 +640,19 @@ def main():
         default=1.0,
         help="Seconds to wait between requests (default: 1.0).",
     )
+    parser.add_argument(
+        "--parser",
+        choices=("bycard", "kinominska"),
+        default=None,
+        help="Schedule source (default: SCHEDULE_PARSER from .env, else bycard).",
+    )
+    parser.add_argument(
+        "--cleanup-days",
+        type=int,
+        default=3,
+        help="Delete logs, generated images and cached posters older than N days "
+        "(0 disables, default: 3).",
+    )
     args = parser.parse_args()
 
     date_obj = args.date or (datetime.now() + timedelta(days=1)).date()
@@ -660,16 +669,37 @@ def main():
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
+    cleanup_unused_files(output_dir, cache_dir, args.cleanup_days)
+
     session = requests.Session()
 
-    parser_name = os.getenv("SCHEDULE_PARSER", "kinominska")
-    schedule_parser = get_parser(parser_name, delay=args.delay)
+    parser_name = args.parser or os.getenv("SCHEDULE_PARSER", DEFAULT_PARSER)
+    try:
+        sources = parser_chain(parser_name)
+    except ValueError as e:
+        parser.error(str(e))
 
-    logger.info(f"Using parser: {parser_name}")
-    movies = schedule_parser.fetch_schedule(session, date_obj)
+    schedule_parser = None
+    movies = []
+
+    for name in sources:
+        candidate = get_parser(name, delay=args.delay)
+        logger.info(f"Using parser: {name}")
+        try:
+            movies = candidate.fetch_schedule(session, date_obj)
+        except Exception as e:
+            logger.warning("Parser '%s' failed: %s", name, e)
+            movies = []
+
+        if movies:
+            schedule_parser = candidate
+            break
+
+        logger.info("Parser '%s' returned no movies for %s.", name, date_obj)
+
     logger.info(f"Found {len(movies)} movies")
 
-    if not movies:
+    if not movies or schedule_parser is None:
         logger.info("No sessions found for this date.")
         return
 

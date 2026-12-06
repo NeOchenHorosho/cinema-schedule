@@ -1,6 +1,8 @@
 import argparse
 import logging
+import os
 import sys
+import time
 import types
 from datetime import date
 from pathlib import Path
@@ -579,3 +581,131 @@ def test_main_stops_early_when_schedule_is_empty(
     ms.main()
 
     generate_images.assert_not_called()
+
+
+def write_with_age(path, age_days):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("content", encoding="utf-8")
+    timestamp = time.time() - age_days * 86400
+    os.utime(path, (timestamp, timestamp))
+    return path
+
+
+def test_cleanup_old_files_removes_only_old_matching_entries(tmp_path):
+    old_log = write_with_age(tmp_path / "logs-01-Января.txt", 4)
+    new_log = write_with_age(tmp_path / "logs-02-Января.txt", 1)
+    unrelated_old = write_with_age(tmp_path / "notes.txt", 4)
+
+    removed = ms.cleanup_old_files([(tmp_path, ms.LOG_FILE_PATTERN)], 3)
+
+    assert removed == [str(old_log)]
+    assert not old_log.exists()
+    assert new_log.exists()
+    assert unrelated_old.exists()
+
+
+def test_cleanup_old_files_is_disabled_for_zero_days(tmp_path):
+    old_log = write_with_age(tmp_path / "logs-01-Января.txt", 30)
+
+    removed = ms.cleanup_old_files([(tmp_path, ms.LOG_FILE_PATTERN)], 0)
+
+    assert removed == []
+    assert old_log.exists()
+
+
+def test_cleanup_unused_files_covers_logs_images_and_cache(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    output_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+
+    old_log = write_with_age(tmp_path / "logs-01-Января.txt", 4)
+    old_image = write_with_age(output_dir / "01 Января 1.jpg", 4)
+    fresh_image = write_with_age(output_dir / "02 Января 1.jpg", 1)
+    unrelated_image = write_with_age(output_dir / "photo.jpg", 4)
+    old_poster = write_with_age(cache_dir / "poster.jpg", 4)
+    fresh_poster = write_with_age(cache_dir / "fresh.png", 1)
+
+    removed = ms.cleanup_unused_files(output_dir, cache_dir, 3)
+
+    assert {Path(path).name for path in removed} == {
+        old_log.name,
+        old_image.name,
+        old_poster.name,
+    }
+    assert not old_log.exists()
+    assert not old_image.exists()
+    assert not old_poster.exists()
+    assert fresh_image.exists()
+    assert fresh_poster.exists()
+    assert unrelated_image.exists()
+
+
+def test_cleanup_unused_files_ignores_missing_directories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    removed = ms.cleanup_unused_files(
+        tmp_path / "missing-out", tmp_path / "missing-cache", 3
+    )
+
+    assert removed == []
+
+
+def test_main_falls_back_to_kinominska_when_bycard_fails(tmp_path, monkeypatch):
+    calls = []
+
+    class FailingParser:
+        def fetch_schedule(self, session, date_obj):
+            raise RuntimeError("bycard is down")
+
+    class WorkingParser:
+        def fetch_schedule(self, session, date_obj):
+            calls.append("schedule")
+            return [{"title": "Movie", "href": "/events/movie"}]
+
+        def fetch_movie_detail(self, session, href):
+            calls.append(("detail", href))
+            return {"genres": ["Drama"]}
+
+    parsers = {"bycard": FailingParser(), "kinominska": WorkingParser()}
+
+    def fake_get_parser(name, delay):
+        calls.append(("parser", name))
+        return parsers[name]
+
+    generate_images = Mock(return_value=[str(tmp_path / "out" / "a.jpg")])
+    upload_schedule_images = Mock()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SCHEDULE_PARSER", "bycard")
+    monkeypatch.setattr(ms, "setup_logging", Mock())
+    monkeypatch.setattr(ms.requests, "Session", Mock(return_value=object()))
+    monkeypatch.setattr(ms, "get_parser", fake_get_parser)
+    monkeypatch.setattr(ms, "download_poster", Mock())
+    monkeypatch.setattr(ms, "generate_images", generate_images)
+    monkeypatch.setattr(ms.time, "sleep", Mock())
+    monkeypatch.setitem(
+        sys.modules,
+        "magicinfo",
+        types.SimpleNamespace(upload_schedule_images=upload_schedule_images),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "make_schedule.py",
+            "--date",
+            "2026-06-27",
+            "--output",
+            str(tmp_path / "out"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ],
+    )
+
+    ms.main()
+
+    assert ("parser", "bycard") in calls
+    assert ("parser", "kinominska") in calls
+    assert calls.index(("parser", "bycard")) < calls.index(("parser", "kinominska"))
+    assert ("detail", "/events/movie") in calls
+    generate_images.assert_called_once()

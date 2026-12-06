@@ -54,9 +54,7 @@ class KinominskaParser(BaseParser):
                         continue
 
                     time_str = spans[0].get_text(strip=True)
-                    hall_text = spans[2].get_text(strip=True) if len(spans) > 2 else ""
-                    hall_match = re.search(r"(\d+)", hall_text)
-                    hall = int(hall_match.group(1)) if hall_match else None
+                    hall = self._extract_hall(spans)
 
                     sessions.append({"time": time_str, "hall": hall})
 
@@ -73,6 +71,20 @@ class KinominskaParser(BaseParser):
                 current_head = None
 
         return movies
+
+    @staticmethod
+    def _extract_hall(spans):
+        """Return the hall number from the button's "Зал N" label.
+
+        Session buttons carry a variable number of tags (e.g. "2D", "4K"), so
+        the hall is not at a fixed index. Only the explicit "Зал" label is
+        trusted: a numeric tag such as "4K" must never be read as a hall.
+        """
+        for span in spans:
+            match = re.search(r"Зал\s*(\d+)", span.get_text(strip=True), re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+        return None
 
     def fetch_movie_detail(self, session, href):
         detail_url = urljoin(BASE_URL, href)

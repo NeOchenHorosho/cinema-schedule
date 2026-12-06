@@ -7,30 +7,37 @@
 - No framework. Functions are module-level or class methods on parser classes.
 
 ## Parser selection
-- Set `SCHEDULE_PARSER=kinominska` or `SCHEDULE_PARSER=bycard` in `.env`.
-- Defaults to `kinominska` if unset.
+- Set `SCHEDULE_PARSER=bycard` (default) or `SCHEDULE_PARSER=kinominska` in `.env`, or pass `--parser`.
+- `bycard` is the default in `parsers/__init__.py`; `kinominska` is the automatic fallback when the selected parser raises or returns no movies.
+- `parser_chain()` returns the ordered sources; `get_parser()` raises `ValueError` for unknown names.
 - Each parser loads its own URL constants internally (not configurable via .env).
 
 ## Commands
 - `python make_schedule.py` — generate for tomorrow
 - `python make_schedule.py --date 27.06.2026` — specific date
 - `python make_schedule.py --output ./out --delay 0.5` — custom output/delay
+- `python make_schedule.py --parser kinominska` — force a source, no fallback
+- `python make_schedule.py --cleanup-days 0` — disable the age-based cleanup
 - `pip install -r requirements.txt` — install dependencies (requests, beautifulsoup4, Pillow, python-dotenv)
 - MagicINFO integration is controlled via `.env` — copy `.env.example` to `.env` and fill in values.
 - Swagger spec at `swagger.json` documents the MagicINFO REST API v1.0.
 
-## No test/lint/CI
-- There are no tests, no linter config, no typechecker, and no CI workflows.
-- Do not try to run `pytest`, `ruff`, `mypy`, etc.
+## Tests and lint
+- Unit tests live in `tests/` and run in CI: `uv run pytest` (do not skip them).
+- `ruff` is available in the dev dependency group but is not enforced in CI; the codebase has pre-existing BLE001/DTZ findings.
+- No typechecker.
 
 ## Gotchas
 - **Supersampling**: all rendering uses `SCALE = 2`. Layout coordinates are doubled internally, then the image is downscaled via LANCZOS. Keep this in mind when adjusting any pixel values.
 - **Font cascade**: looks in `fonts/`, then Windows/Mac/Linux system dirs, then bundled DejaVu. No system font installation needed as long as `fonts/` is present.
 - **Cyrillic filenames**: output files like `27 Июня 1.jpg`. Works on modern systems but worth noting.
 - **Poster cache**: `cache/` stores downloaded posters by remote filename. Stale if the server reuses filenames—delete `cache/` to force re-download.
-- **bycard.by hall info**: hall numbers come from `GET https://abws.bycard.by/api/v2/frame/session/{sid}` (one request per session). `map.hallName` is the field (e.g. "Зал 1.").
-- **bycard.by time param**: the `?time=` parameter on the schedule page is a Unix timestamp for midnight UTC+3 of the target day.
-- **bycard.by session API**: some session IDs from the JSON-LD may return 404 from the session API. The parser logs a warning and sets `hall=None` in that case.
+- **bycard.by schedule API**: `GET https://webgate.24guru.by/api/v2/schedule/objects/100?time=<ts>&cityId=0` returns `data[].events[]` with `name`, `slug`, `minAge`, `duration`, `image` (multiple sizes + `original`), `genres[].name` and `sessions[]` (`id`, `timeStr`). Sessions are already filtered to the requested day.
+- **bycard.by detail API**: `GET https://webgate.24guru.by/api/v3/pages/events/{slug}` returns `performance` with `genres[].name`, `minAge`, `duration`, `image`, and `addation.country` (the only field missing from the schedule API). No auth or special headers needed.
+- **bycard.by time param**: `time` is a Unix timestamp for local midnight UTC+3 of the target day (`BycardParser._date_to_timestamp`). The old HTML `?time=` param and JSON-LD `ScreeningEvent` are gone — do not reinstate them.
+- **bycard.by hall info**: halls are NOT in the schedule/detail APIs. They come from `GET https://abws.bycard.by/api/v2/frame/session/{sid}` (one request per session). Use `map.hallName` (fall back to `map.name`); a 404 means the session disappeared and it is skipped.
+- **kinominska hall parsing**: session buttons contain a variable number of `span.button-text` tags (`2D`, `4K`, …). A fixed index is a bug: `spans[2]` was `"4K"` and produced hall `4`. Always locate the `Зал N` label (`KinominskaParser._extract_hall`), never a numeric tag.
+- **Cleanup**: `cleanup_unused_files` runs at the start of every run and deletes by mtime: root `logs-*.txt`, generated `DD <Month> N.jpg` files in the output dir, and poster images in the cache dir. `--cleanup-days 0` disables it.
 - **MagicINFO auth**: `POST /MagicInfo/restapi/v2.0/auth` with `{"username":"...","password":"...","grantType":"password"}` returns a JWT. Use it as `api_key` header for all REST API calls.
 - **MagicINFO groups**: schedule groups may be nested — the code walks child groups if the target isn't found at the root level.
 - **MagicINFO DataTables**: list endpoints return `items.data[]` (not bare `items[]`). Both formats are handled. Schedule items use `programName`/`programId`, not `name`/`id`.
